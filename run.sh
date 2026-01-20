@@ -1,0 +1,1 @@
+java -cp "lib/flatlaf-3.7.jar:lib/servlet-api.jar:lib/mysql-connector-j-9.5.0.jar:class" main.Main
