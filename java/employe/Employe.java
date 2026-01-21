@@ -1,4 +1,4 @@
-package java.employe;
+package employe;
 import java.net.Socket;
 
 public class Employe {

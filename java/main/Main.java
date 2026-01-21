@@ -1,6 +1,6 @@
-package java.main;
+package main;
 import javax.swing.SwingUtilities;
-import java.application.ApplicationPrincipale;
+import application.ApplicationPrincipale;
 public class Main {
     public static void main(String[] args) {
         // ServeurSocket serveur = new ServeurSocket(5000);

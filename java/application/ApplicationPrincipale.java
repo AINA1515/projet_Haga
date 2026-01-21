@@ -1,4 +1,4 @@
-package java.application;
+package application;
 import java.awt.*;
 import java.io.IOException;
 
@@ -8,8 +8,8 @@ import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import java.util.ArrayList;
 import java.util.List;
-import java.employe.Employe;
-import java.serveur.ServeurSocket;
+import employe.Employe;
+import serveur.ServeurSocket;
 
 public class ApplicationPrincipale extends JFrame {
     private ServeurSocket serveur;
@@ -39,8 +39,8 @@ public class ApplicationPrincipale extends JFrame {
         mainPanel = new JPanel(cardLayout);
         mainPanel.setBorder(new EmptyBorder(20, 20, 20, 20));
 
-        panelLogin = creerPanelLogin();
-        panelListe = new JPanelListeEmployes(cardLayout, mainPanel);
+    panelLogin = creerPanelLogin();
+    panelListe = new JPanelListeEmployes(cardLayout, mainPanel, employes);
         panelDashboard = creerPanelDashboard();
         panelChatAdmin = creerPanelChatAdmin();
 
@@ -91,6 +91,8 @@ public class ApplicationPrincipale extends JFrame {
                     "admin".equals(new String(mdp.getPassword()))) {
 
                 employes.clear();
+                // DEBUG: ajouter un employé factice pour vérifier l'affichage
+                employes.add(new Employe("Employe de test", null));
 
                 try {
                     serveur = new ServeurSocket(5000, employes);

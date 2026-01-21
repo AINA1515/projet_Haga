@@ -1,4 +1,4 @@
-package java.serveur;
+package serveur;
 
 import java.io.BufferedReader; // Remplacez java.awt.List par java.util.List
 import java.io.IOException;
@@ -6,7 +6,7 @@ import java.io.InputStreamReader;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.List;
-import java.employe.Employe;
+import employe.Employe;
 
 public class ServeurSocket extends Thread {
 

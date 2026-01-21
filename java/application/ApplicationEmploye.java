@@ -1,4 +1,4 @@
-package java.application;
+package application;
 public class ApplicationEmploye {
     String nom, statut, memoire, cpu;
 
