@@ -1,4 +1,5 @@
 package app.application;
+
 import java.awt.*;
 import java.io.IOException;
 
@@ -100,8 +101,10 @@ public class ApplicationPrincipale extends JFrame {
                 } catch (IOException ex) {
                     // Si le port est déjà utilisé, on poursuit sans démarrer le serveur
                     String msg = ex.getMessage() == null ? "" : ex.getMessage().toLowerCase();
-                    if (ex instanceof java.net.BindException || msg.contains("address already in use") || msg.contains("adresse déjà utilisée")) {
-                        JOptionPane.showMessageDialog(this, "Le port 5000 est déjà utilisé — l'interface s'affiche quand même.");
+                    if (ex instanceof java.net.BindException || msg.contains("address already in use")
+                            || msg.contains("adresse déjà utilisée")) {
+                        JOptionPane.showMessageDialog(this,
+                                "Le port 5000 est déjà utilisé — l'interface s'affiche quand même.");
                     } else {
                         ex.printStackTrace();
                         JOptionPane.showMessageDialog(this, "Erreur serveur: " + ex.getMessage());
