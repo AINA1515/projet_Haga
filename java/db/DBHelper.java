@@ -3,13 +3,18 @@ package db;
 import java.sql.*;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.ArrayList;
+import java.util.List;
 
 public class DBHelper {
     // Update these if your DB uses different credentials
     // Use the adminSys database as configured
-    private static final String URL = "jdbc:mysql://localhost:3306/adminSys?serverTimezone=UTC";
+    private static final String DB_NAME = "adminSys";
     private static final String USER = "root";
     private static final String PASS = "";
+
+    // Default host for admin (localhost)
+    private static String dbHost = "localhost";
 
     private static final Logger LOG = Logger.getLogger(DBHelper.class.getName());
 
@@ -21,8 +26,32 @@ public class DBHelper {
         }
     }
 
+    /**
+     * Configure the database host for client connections.
+     * Admin should use localhost (default), clients should set the server IP.
+     */
+    public static void setDbHost(String host) {
+        if (host != null && !host.trim().isEmpty()) {
+            dbHost = host.trim();
+        }
+    }
+
+    /**
+     * Get the current database host.
+     */
+    public static String getDbHost() {
+        return dbHost;
+    }
+
+    /**
+     * Build the JDBC URL with the current host.
+     */
+    private static String getUrl() {
+        return "jdbc:mysql://" + dbHost + ":3306/" + DB_NAME + "?serverTimezone=UTC";
+    }
+
     public static Connection getConnection() throws SQLException {
-        return DriverManager.getConnection(URL, USER, PASS);
+        return DriverManager.getConnection(getUrl(), USER, PASS);
     }
 
     /**
@@ -93,8 +122,8 @@ public class DBHelper {
         }
     }
 
-    public static java.util.List<String> loadMessages(int employeeId) throws SQLException {
-        java.util.List<String> out = new java.util.ArrayList<>();
+    public static List<String> loadMessages(int employeeId) throws SQLException {
+        List<String> out = new ArrayList<>();
         try (Connection c = getConnection()) {
             String q = "SELECT message, isAdmin, date FROM message WHERE idEmployee = ? ORDER BY date";
             try (PreparedStatement ps = c.prepareStatement(q)) {
@@ -118,6 +147,86 @@ public class DBHelper {
             String q = "SELECT id FROM employee WHERE id = ? LIMIT 1";
             try (PreparedStatement ps = c.prepareStatement(q)) {
                 ps.setInt(1, id);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next();
+                }
+            }
+        }
+    }
+
+    public static String getEmployeeName(int id) throws SQLException {
+        try (Connection c = getConnection()) {
+            String q = "SELECT nom FROM employee WHERE id = ? LIMIT 1";
+            try (PreparedStatement ps = c.prepareStatement(q)) {
+                ps.setInt(1, id);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) return rs.getString(1);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Récupère l'adresse IP d'un employé par son ID.
+     * @param id L'ID de l'employé
+     * @return L'adresse IP ou null si non trouvée
+     */
+    public static String getEmployeeIp(int id) throws SQLException {
+        try (Connection c = getConnection()) {
+            String q = "SELECT ip FROM employee WHERE id = ? LIMIT 1";
+            try (PreparedStatement ps = c.prepareStatement(q)) {
+                ps.setInt(1, id);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) return rs.getString(1);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Return employee id matching nom + prenom, or 0 if not found.
+     */
+    public static int getEmployeeIdByNomPrenom(String nom, String prenom) throws SQLException {
+        try (Connection c = getConnection()) {
+            String q = "SELECT id FROM employee WHERE nom = ? AND prenom = ? LIMIT 1";
+            try (PreparedStatement ps = c.prepareStatement(q)) {
+                ps.setString(1, nom);
+                ps.setString(2, prenom == null ? "" : prenom);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) return rs.getInt(1);
+                }
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Verify that an employee row with the given id has the specified nom and prenom.
+     * Case-insensitive comparison.
+     * Si le prénom en BDD est vide/NULL, on accepte n'importe quel prénom.
+     */
+    public static boolean verifyEmployeeNomPrenomId(int id, String nom, String prenom) throws SQLException {
+        try (Connection c = getConnection()) {
+            // D'abord, essayer avec nom + prénom exact
+            String q = "SELECT id FROM employee WHERE id = ? AND LOWER(nom) = LOWER(?) AND (LOWER(prenom) = LOWER(?) OR prenom IS NULL OR prenom = '') LIMIT 1";
+            try (PreparedStatement ps = c.prepareStatement(q)) {
+                ps.setInt(1, id);
+                ps.setString(2, nom);
+                ps.setString(3, prenom == null ? "" : prenom);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return true;
+                    }
+                }
+            }
+            
+            // Si pas trouvé, essayer juste avec id + nom (ignore prénom)
+            q = "SELECT id FROM employee WHERE id = ? AND LOWER(nom) = LOWER(?) LIMIT 1";
+            try (PreparedStatement ps = c.prepareStatement(q)) {
+                ps.setInt(1, id);
+                ps.setString(2, nom);
                 try (ResultSet rs = ps.executeQuery()) {
                     return rs.next();
                 }
@@ -163,8 +272,8 @@ public class DBHelper {
      * Aggregated usage query. groupBy = "day" or "hour"
      * Returns a list of String arrays: [periodLabel, avgMemMb, avgCpuPercent, samples]
      */
-    public static java.util.List<String[]> getAppUsageAggregated(int employeeId, String appName, java.sql.Timestamp from, java.sql.Timestamp to, String groupBy) throws SQLException {
-        java.util.List<String[]> out = new java.util.ArrayList<>();
+    public static List<String[]> getAppUsageAggregated(int employeeId, String appName, java.sql.Timestamp from, java.sql.Timestamp to, String groupBy) throws SQLException {
+        List<String[]> out = new ArrayList<>();
         ensureAppReportTable();
         try (Connection c = getConnection()) {
             String q;

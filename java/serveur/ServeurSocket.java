@@ -1,14 +1,17 @@
 package serveur;
 
-import java.io.BufferedReader; // Remplacez java.awt.List par java.util.List
+import java.io.BufferedReader; 
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Map;
+import java.io.PrintWriter;
 import java.util.concurrent.atomic.AtomicInteger;
 import employe.Employe;
-import db.DBHelper;
 import application.*;
 
 public class ServeurSocket extends Thread {
@@ -16,8 +19,12 @@ public class ServeurSocket extends Thread {
     private ServerSocket serverSocket;
     private List<Employe> employes;
     private ApplicationPrincipale parent;
+    // writers for active admin message connections
+    private List<PrintWriter> adminWriters = Collections.synchronizedList(new ArrayList<>());
+    // writers for employee message (netcat) connections keyed by employee id
+    private Map<Integer, PrintWriter> msgWriters = new java.util.concurrent.ConcurrentHashMap<>();
     private static final AtomicInteger idCounter = new AtomicInteger(1);
-    
+
     public ServeurSocket() {
         // Constructeur par défaut
     }
@@ -40,7 +47,7 @@ public class ServeurSocket extends Thread {
         this.serverSocket = serverSocket;
         this.employes = employes;
     }
-    
+
     public ServerSocket getServerSocket() {
         return serverSocket;
     }
@@ -62,168 +69,165 @@ public class ServeurSocket extends Thread {
         this.employes = employes;
     }
 
+    /**
+     * Stop the server socket and cleanup resources.
+     */
+    public void stopServer() {
+        try {
+            if (serverSocket != null && !serverSocket.isClosed()) {
+                serverSocket.close();
+            }
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
+        // clear writers
+        try {
+            synchronized (adminWriters) { adminWriters.clear(); }
+            msgWriters.clear();
+        } catch (Exception ignore) {}
+    }
+
     @Override
     public void run() {
         while (true) {
             try {
                 Socket socket = serverSocket.accept();
-
-        BufferedReader in = new BufferedReader(
-            new InputStreamReader(socket.getInputStream()));
-
-        String firstLine = in.readLine(); // initial line
-        String nomEmploye = firstLine;
-        String clientIp = socket.getInetAddress().getHostAddress();
-
-        int dbId = 0;
-        int id = idCounter.getAndIncrement();
-
-        if (firstLine != null && firstLine.startsWith("ID:")) {
-            // expected format: ID:<id>:<name>
-            try {
-                String[] parts = firstLine.split(":", 3);
-                if (parts.length >= 2) {
-                    int sentId = Integer.parseInt(parts[1]);
-                    // check in DB
-                    try {
-                        if (DBHelper.employeeExists(sentId)) {
-                            dbId = sentId;
-                            id = dbId;
-                        }
-                    } catch (Exception ex) {
-                        ex.printStackTrace();
-                    }
-                }
-                if (parts.length == 3) {
-                    nomEmploye = parts[2];
-                }
-            } catch (Exception ex) {
-                // malformed, fallback to default
-                nomEmploye = firstLine;
-            }
-        } else {
-            // fallback: previous behavior (ensure by name+ip)
-            try {
-                dbId = DBHelper.ensureEmployeeExists(nomEmploye, clientIp);
-                if (dbId > 0) id = dbId;
-            } catch (Exception ex) {
-                ex.printStackTrace();
-            }
-        }
-
-        Employe emp = new Employe(id, nomEmploye, socket);
-
-                employes.add(emp);
-
-                System.out.println("Employé connecté : " + nomEmploye + " (id=" + id + ")");
-
-                // start a per-client reader thread to handle incoming messages
-                BufferedReader readerForClient = in;
-                new Thread(() -> {
-                    try {
-                        String line;
-                        while ((line = readerForClient.readLine()) != null) {
-                            if (line.trim().isEmpty()) continue;
-
-                            // Ensure we have a DB id for this employee before saving
-                            int dbIdForMessage = emp.getId();
-                            try {
-                                if (dbIdForMessage <= 0 || !DBHelper.employeeExists(dbIdForMessage)) {
-                                    // try to ensure by name+ip (may insert)
-                                    int ensured = DBHelper.ensureEmployeeExists(emp.getNom(), socket.getInetAddress().getHostAddress());
-                                    if (ensured > 0) {
-                                        dbIdForMessage = ensured;
-                                        emp.setId(ensured);
-                                    }
-                                }
-                            } catch (Exception ex) {
-                                ex.printStackTrace();
-                            }
-
-                            if (dbIdForMessage > 0) {
-                                try {
-                                    DBHelper.saveMessage(dbIdForMessage, line, false);
-                                } catch (Exception ex) {
-                                    ex.printStackTrace();
-                                    System.err.println("Erreur sauvegarde DB pour employee id=" + dbIdForMessage + ": " + ex.getMessage());
-                                    // notify UI if available so we can show a visible indicator
-                                    if (parent != null) {
-                                        parent.notifyDBSaveFailure(emp, ex.getMessage());
-                                    }
-                                }
-                            } else {
-                                // can't save because no valid DB id — log and continue
-                                System.err.println("Impossible d'enregistrer le message, employee DB id inconnu pour " + emp.getNom());
-                                if (parent != null) {
-                                    parent.notifyDBSaveFailure(emp, "Employee DB id inconnu");
-                                }
-                            }
-
-                            // If this is an application report, handle specially: format expected
-                            // APP:<nomApp>:<statut>:<memoire>:<cpu>
-                            if (line.startsWith("APP:") && parent != null) {
-                                // parse the APP payload and persist
-                                try {
-                                    String payload = line.substring(4);
-                                    String[] parts = payload.split(":", 4);
-                                    if (parts.length >= 4) {
-                                        String nomApp = parts[0];
-                                        String statut = parts[1];
-                                        String mem = parts[2];
-                                        String cpu = parts[3];
-                                        Integer memMb = null;
-                                        Double cpuPct = null;
-                                        try {
-                                            // try to extract numeric memory in MB if provided like "520 MB"
-                                            if (mem != null && !mem.isEmpty()) {
-                                                String digits = mem.replaceAll("[^0-9]", "");
-                                                if (!digits.isEmpty()) memMb = Integer.parseInt(digits);
-                                            }
-                                        } catch (Exception ignore) {}
-                                        try {
-                                            if (cpu != null && !cpu.isEmpty()) {
-                                                String digits = cpu.replaceAll("[^0-9.,]", "").replace(',', '.');
-                                                if (!digits.isEmpty()) cpuPct = Double.parseDouble(digits);
-                                            }
-                                        } catch (Exception ignore) {}
-                                        // persist
-                                        try {
-                                            if (emp.getId() > 0) {
-                                                db.DBHelper.saveAppReport(emp.getId(), nomApp, statut, memMb, cpuPct);
-                                            }
-                                        } catch (Exception ex) {
-                                            ex.printStackTrace();
-                                            if (parent != null) parent.notifyDBSaveFailure(emp, ex.getMessage());
-                                        }
-                                    }
-                                } catch (Exception ex) {
-                                    ex.printStackTrace();
-                                }
-                                // notify UI as well
-                                parent.onEmployeeAppReport(emp, line);
-                            } else {
-                                // Notify UI (if present) as a chat/message
-                                if (parent != null) {
-                                    parent.onEmployeeMessage(emp, line);
-                                }
-                            }
-                        }
-                    } catch (IOException io) {
-                        // client disconnected
-                    } finally {
-                        try {
-                            socket.close();
-                        } catch (Exception ex) {
-                        }
-                        // remove from list
-                        employes.remove(emp);
-                        System.out.println("Employé déconnecté : " + emp.getNom() + " (id=" + emp.getId() + ")");
-                    }
-                }).start();
-
+                handleConnection(socket);
             } catch (IOException e) {
                 e.printStackTrace();
             }
+        }
+    }
+
+    private void handleConnection(Socket socket) {
+        try {
+            BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+            java.io.PrintWriter out = new java.io.PrintWriter(socket.getOutputStream(), true);
+
+            String firstLine = in.readLine();
+            String clientIp = socket.getInetAddress().getHostAddress();
+            
+            System.out.println("[CONNEXION] IP: " + clientIp + " - Reçu: '" + firstLine + "'");
+            
+            if (firstLine == null) {
+                socket.close();
+                return;
+            }
+
+            // AUTH: client authentication request (no direct DB access from client)
+            if (firstLine.startsWith("AUTH:")) {
+                handleAuthRequest(socket, out, firstLine);
+            }
+            // ADMIN or raw admin TO connection (no auth required for TO:)
+            else if (firstLine.startsWith("ADMIN:") || firstLine.startsWith("TO:")) {
+                // delegate to admin handler
+                handleAdminConnection(socket, in, out, firstLine);
+            } else if (firstLine.startsWith("MSG:")) {
+                handleMessageChannel(socket, in, out, firstLine, clientIp);
+            } else {
+                handleEmployeeControlConnection(socket, in, out, firstLine, clientIp);
+            }
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
+    }
+
+    // Delegation to handler classes
+    private void handleAdminConnection(Socket socket, BufferedReader in, java.io.PrintWriter out, String firstLine) {
+        AdminConnectionHandler handler = new AdminConnectionHandler(socket, in, out, adminWriters, msgWriters, employes, parent);
+        new Thread(handler).start();
+    }
+
+    public java.util.List<PrintWriter> getAdminWriters() {
+        return adminWriters;
+    }
+
+    public Map<Integer, PrintWriter> getMsgWriters() {
+        return msgWriters;
+    }
+
+    public List<Employe> getEmployesList() {
+        return employes;
+    }
+
+    public ApplicationPrincipale getParent() {
+        return parent;
+    }
+
+    public static int getAndIncrementIdCounter() {
+        return idCounter.getAndIncrement();
+    }
+
+    private void handleMessageChannel(Socket socket, BufferedReader in, java.io.PrintWriter out, String firstLine, String clientIp) {
+        // Delegate to MessageChannelHandler
+        MessageChannelHandler handler = new MessageChannelHandler(socket, in, out, msgWriters, employes, parent, adminWriters, firstLine, clientIp);
+        new Thread(handler).start();
+    }
+    private void handleEmployeeControlConnection(Socket socket, BufferedReader in, java.io.PrintWriter out, String firstLine, String clientIp) {
+        EmployeeControlHandler handler = new EmployeeControlHandler(socket, in, out, employes, parent, firstLine, clientIp);
+        new Thread(handler).start();
+    }
+
+    /**
+     * Handle AUTH: request from client for login verification.
+     * Format: AUTH:id:nom:prenom
+     * Response: AUTH_OK:nom or AUTH_FAIL:message
+     */
+    private void handleAuthRequest(Socket socket, java.io.PrintWriter out, String firstLine) {
+        try {
+            // Parse AUTH:id:nom:prenom
+            String data = firstLine.substring(5); // remove "AUTH:"
+            String[] parts = data.split(":", 3);
+            if (parts.length < 3) {
+                out.println("AUTH_FAIL:Format invalide");
+                socket.close();
+                return;
+            }
+            int id;
+            try {
+                id = Integer.parseInt(parts[0].trim());
+            } catch (NumberFormatException e) {
+                out.println("AUTH_FAIL:ID invalide");
+                socket.close();
+                return;
+            }
+            String nom = parts[1].trim();
+            String prenom = parts[2].trim();
+
+            System.out.println("[AUTH] Tentative login - ID: " + id + ", Nom: '" + nom + "', Prenom: '" + prenom + "'");
+            System.out.println("[AUTH] IP client: " + socket.getInetAddress().getHostAddress());
+
+            // Verify in database (server has localhost access to MySQL)
+            boolean ok = false;
+            try {
+                ok = db.DBHelper.verifyEmployeeNomPrenomId(id, nom, prenom);
+            } catch (Exception dbEx) {
+                System.out.println("[AUTH] Erreur BDD: " + dbEx.getMessage());
+                dbEx.printStackTrace();
+            }
+            System.out.println("[AUTH] Résultat vérification: " + ok);
+            if (ok) {
+                String dbName = db.DBHelper.getEmployeeName(id);
+                if (dbName == null || dbName.isEmpty()) dbName = nom;
+                String response = "AUTH_OK:" + dbName;
+                System.out.println("[AUTH] Envoi réponse: " + response);
+                out.println(response);
+                out.flush();
+                System.out.println("[AUTH] Réponse envoyée, fermeture socket");
+            } else {
+                String response = "AUTH_FAIL:Identifiants incorrects";
+                System.out.println("[AUTH] Envoi réponse: " + response);
+                out.println(response);
+                out.flush();
+            }
+            socket.close();
+        } catch (Exception e) {
+            e.printStackTrace();
+            try {
+                out.println("AUTH_FAIL:Erreur serveur");
+                out.flush();
+                socket.close();
+            } catch (Exception ignore) {}
         }
     }
 }

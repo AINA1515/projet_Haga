@@ -12,9 +12,14 @@ import java.util.ArrayList;
 import java.util.List;
 import employe.Employe;
 import serveur.ServeurSocket;
+import serveur.SSHExecutor;
 import db.DBHelper;
 import java.util.HashMap;
 import java.util.Map;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 
 public class ApplicationPrincipale extends JFrame {
     private ServeurSocket serveur;
@@ -34,6 +39,11 @@ public class ApplicationPrincipale extends JFrame {
     private employe.Employe currentChatEmploye;
     private java.util.Map<Integer, StringBuilder> chatHistories = new HashMap<>();
     private JLabel dbStatusLabel;
+    // admin netcat process for messages (optional)
+    private Process ncProcessAdmin;
+    private BufferedWriter ncAdminIn;
+    private BufferedReader ncAdminOut;
+    private int adminPort = 5000;
 
     public ApplicationPrincipale() {
         setTitle("Gestion des Employés");
@@ -93,19 +103,54 @@ public class ApplicationPrincipale extends JFrame {
         gbc.gridx = 1;
         panel.add(mdp, gbc);
 
-        JButton btn = new JButton("Se connecter");
+        // Admin port
         gbc.gridx = 0;
         gbc.gridy = 3;
+        panel.add(new JLabel("Port :"), gbc);
+        JTextField portField = new JTextField(Integer.toString(adminPort), 15);
+        gbc.gridx = 1;
+        panel.add(portField, gbc);
+
+        // SSH password for employee machines
+        gbc.gridx = 0;
+        gbc.gridy = 4;
+        panel.add(new JLabel("SSH Password :"), gbc);
+        JPasswordField sshPassField = new JPasswordField(15);
+        gbc.gridx = 1;
+        panel.add(sshPassField, gbc);
+
+        JButton btn = new JButton("Se connecter");
+        gbc.gridx = 0;
+        gbc.gridy = 5;
         gbc.gridwidth = 2;
         panel.add(btn, gbc);
 
         btn.addActionListener(e -> {
             try {
+                // validate port
+                int port;
+                try {
+                    port = Integer.parseInt(portField.getText().trim());
+                } catch (Exception pe) {
+                    JOptionPane.showMessageDialog(this, "Port invalide");
+                    return;
+                }
+                if (port < 1 || port > 65535) {
+                    JOptionPane.showMessageDialog(this, "Port invalide (1-65535)");
+                    return;
+                }
+
+                // Set SSH password for employee machines
+                String sshPass = new String(sshPassField.getPassword());
+                SSHExecutor.setPassword(sshPass);
+
                 // verify admin credentials from DB
                 if (!DBHelper.verifyAdmin(login.getText(), new String(mdp.getPassword()))) {
                     JOptionPane.showMessageDialog(this, "Identifiants incorrects");
                     return;
                 }
+                // store chosen admin port
+                this.adminPort = port;
             } catch (Exception ex) {
                 ex.printStackTrace();
                 JOptionPane.showMessageDialog(this, "Erreur base de données");
@@ -114,16 +159,58 @@ public class ApplicationPrincipale extends JFrame {
 
             // proceed to show list
             employes.clear();
-            // DEBUG: ajouter un employé factice pour vérifier l'affichage
-            employes.add(new Employe(1, "Employe de test", null));
 
             try {
-                serveur = new ServeurSocket(5000, employes, this);
+                serveur = new ServeurSocket(this.adminPort, employes, this);
                 serveur.start(); // THREAD serveur
             } catch (IOException ex) {
                 ex.printStackTrace();
                 JOptionPane.showMessageDialog(this, "Erreur serveur");
                 return;
+            }
+
+            // Start admin netcat process for messaging (netcat-only messaging)
+            try {
+                ProcessBuilder pb = new ProcessBuilder("nc", "localhost", Integer.toString(this.adminPort));
+                ncProcessAdmin = pb.start();
+                ncAdminIn = new BufferedWriter(new OutputStreamWriter(ncProcessAdmin.getOutputStream()));
+                ncAdminOut = new BufferedReader(new InputStreamReader(ncProcessAdmin.getInputStream()));
+                // Optionally send an initial IDENT line for admin connections
+                ncAdminIn.write("ADMIN:console\n");
+                ncAdminIn.flush();
+                // reader: parse server messages in format FROM:<id>:<message> and display in UI
+                Thread t = new Thread(() -> {
+                    try {
+                        String l;
+                        while ((l = ncAdminOut.readLine()) != null) {
+                            String line = l;
+                            if (line.startsWith("FROM:")) {
+                                String[] p = line.split(":", 3);
+                                if (p.length >= 3) {
+                                    int empId = Integer.parseInt(p[1]);
+                                    String msg = p[2];
+                                    // find the employee name if present in list
+                                    String name = "Employe";
+                                    for (Employe ee : employes)
+                                        if (ee.getId() == empId) {
+                                            name = ee.getNom();
+                                            break;
+                                        }
+                                    // create Employe placeholder for UI update
+                                    Employe tmp = new Employe(empId, name, null);
+                                    final String theMsg = msg;
+                                    SwingUtilities.invokeLater(() -> onEmployeeMessage(tmp, theMsg));
+                                }
+                            }
+                        }
+                    } catch (IOException ioe) {
+                    }
+                });
+                t.setDaemon(true);
+                t.start();
+            } catch (IOException ex) {
+                // ignore: admin netcat optional
+                ex.printStackTrace();
             }
 
             // Rafraîchit la liste toutes les 1s
@@ -135,6 +222,9 @@ public class ApplicationPrincipale extends JFrame {
         return panel;
     }
 
+    // Timer pour le rafraîchissement automatique du dashboard
+    private javax.swing.Timer dashboardRefreshTimer;
+
     // ================= DASHBOARD =================
     private JPanel creerPanelDashboard() {
         JPanel panel = new JPanel(new BorderLayout(10, 10));
@@ -143,16 +233,51 @@ public class ApplicationPrincipale extends JFrame {
         title.setFont(new Font("Segoe UI", Font.BOLD, 22));
 
         JButton retour = new JButton("← Retour");
-        retour.addActionListener(e -> cardLayout.show(mainPanel, "LISTE"));
+        retour.addActionListener(e -> {
+            // Arrêter le timer quand on quitte le dashboard
+            if (dashboardRefreshTimer != null) {
+                dashboardRefreshTimer.stop();
+            }
+            cardLayout.show(mainPanel, "LISTE");
+        });
 
-        // bouton de discussion admin supprimé — pas nécessaire
+        JButton refreshBtn = new JButton("🔄 Rafraîchir");
+        refreshBtn.addActionListener(e -> {
+            if (dashboardEmployeeId > 0) {
+                showDashboardForEmployee(dashboardEmployeeId);
+            }
+        });
+
+        // Checkbox pour auto-refresh
+        JCheckBox autoRefresh = new JCheckBox("Auto (10s)", false);
+        autoRefresh.addActionListener(e -> {
+            if (autoRefresh.isSelected()) {
+                // Démarrer le timer (10 secondes)
+                if (dashboardRefreshTimer == null) {
+                    dashboardRefreshTimer = new javax.swing.Timer(10000, ev -> {
+                        if (dashboardEmployeeId > 0) {
+                            new Thread(() -> {
+                                chargerApplicationsViaSSH(dashboardEmployeeId, DEFAULT_SSH_USER);
+                                SwingUtilities.invokeLater(() -> rafraichirDashboard());
+                            }).start();
+                        }
+                    });
+                }
+                dashboardRefreshTimer.start();
+            } else {
+                if (dashboardRefreshTimer != null) {
+                    dashboardRefreshTimer.stop();
+                }
+            }
+        });
 
         JPanel top = new JPanel(new BorderLayout());
         JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT));
 
         left.add(retour);
-        // right panel remains for layout spacing
+        right.add(refreshBtn);
+        right.add(autoRefresh);
 
         top.add(left, BorderLayout.WEST);
         top.add(title, BorderLayout.CENTER);
@@ -198,6 +323,7 @@ public class ApplicationPrincipale extends JFrame {
                 liste.add(row);
             }
             liste.revalidate();
+            liste.repaint();
         };
 
         filtre.getDocument().addDocumentListener(new DocumentListener() {
@@ -221,11 +347,61 @@ public class ApplicationPrincipale extends JFrame {
 
     private void chargerApplicationsBrutes() {
         applications.clear();
-        applications.add(new ApplicationEmploye("Chrome.exe", "Actif", "520 MB", "8%"));
-        applications.add(new ApplicationEmploye("IntelliJ IDEA", "Actif", "1.2 GB", "15%"));
-        applications.add(new ApplicationEmploye("Slack.exe", "Actif", "340 MB", "3%"));
-        applications.add(new ApplicationEmploye("Teams.exe", "Actif", "410 MB", "6%"));
-        applications.add(new ApplicationEmploye("Spotify.exe", "Arrière-plan", "180 MB", "1%"));
+        // Données par défaut si SSH échoue
+        applications.add(new ApplicationEmploye("(Aucune donnée)", "N/A", "N/A", "N/A"));
+    }
+
+    /**
+     * Charge les applications réelles via SSH depuis la machine de l'employé.
+     * 
+     * @param employeeId L'ID de l'employé
+     * @param sshUser    Le nom d'utilisateur SSH (par défaut "root")
+     */
+    private void chargerApplicationsViaSSH(int employeeId, String sshUser) {
+        applications.clear();
+
+        try {
+            // Récupérer l'IP de l'employé depuis la base de données
+            String ip = DBHelper.getEmployeeIp(employeeId);
+            if (ip == null || ip.isEmpty()) {
+                // Essayer de récupérer l'IP depuis le socket de l'employé connecté
+                for (Employe emp : employes) {
+                    if (emp.getId() == employeeId && emp.getSocket() != null) {
+                        ip = emp.getSocket().getInetAddress().getHostAddress();
+                        break;
+                    }
+                }
+            }
+
+            // Pour les connexions locales, utiliser 127.0.0.1
+            if (ip != null && (ip.equals("0:0:0:0:0:0:0:1") || ip.equals("::1"))) {
+                ip = "127.0.0.1";
+            }
+
+            System.out.println("[SSH] Connexion à l'employé " + employeeId + " - IP: " + ip + " - User: " + sshUser);
+            System.out
+                    .println("[SSH] Mot de passe configuré: " + (SSHExecutor.getPassword().isEmpty() ? "NON" : "OUI"));
+
+            if (ip == null || ip.isEmpty()) {
+                applications.add(new ApplicationEmploye("(IP non disponible)", "Erreur", "N/A", "N/A"));
+                return;
+            }
+
+            // Exécuter la commande SSH pour récupérer les processus
+            java.util.List<SSHExecutor.ProcessInfo> processes = SSHExecutor.getRunningProcesses(ip, sshUser);
+
+            for (SSHExecutor.ProcessInfo proc : processes) {
+                applications.add(new ApplicationEmploye(proc.name, proc.status, proc.memory, proc.cpu));
+            }
+
+            if (applications.isEmpty()) {
+                applications.add(new ApplicationEmploye("(Aucun processus)", "N/A", "N/A", "N/A"));
+            }
+
+        } catch (Exception ex) {
+            ex.printStackTrace();
+            applications.add(new ApplicationEmploye("(Erreur SSH: " + ex.getMessage() + ")", "Erreur", "N/A", "N/A"));
+        }
     }
 
     /**
@@ -258,25 +434,78 @@ public class ApplicationPrincipale extends JFrame {
         return appsByEmployee.getOrDefault(employeeId, new ArrayList<>());
     }
 
+    // Nom d'utilisateur SSH par défaut pour toutes les machines employés
+    private static final String DEFAULT_SSH_USER = System.getProperty("user.name");
+
     /**
      * Show the dashboard and populate it with the applications reported by the
-     * given employee.
+     * given employee. Utilise SSH pour récupérer les vrais processus.
      */
     public void showDashboardForEmployee(int employeeId) {
-        java.util.List<ApplicationEmploye> apps = getAppsForEmployee(employeeId);
-        if (apps == null || apps.isEmpty()) {
-            chargerApplicationsBrutes();
-        } else {
-            applications.clear();
-            applications.addAll(apps);
-        }
         // remember which employee the dashboard is currently showing
         this.dashboardEmployeeId = employeeId;
+
+        // Afficher un message de chargement
+        applications.clear();
+        applications.add(new ApplicationEmploye("Chargement...", "Veuillez patienter", "", ""));
         cardLayout.show(mainPanel, "DASHBOARD");
+
+        // Charger les applications en arrière-plan via SSH
+        new Thread(() -> {
+            // Utiliser le nom d'utilisateur par défaut (nom de l'utilisateur courant du
+            // système)
+            chargerApplicationsViaSSH(employeeId, DEFAULT_SSH_USER);
+
+            // Mettre à jour l'interface sur le thread EDT
+            SwingUtilities.invokeLater(() -> {
+                // Refresh le dashboard panel
+                rafraichirDashboard();
+            });
+        }).start();
     }
 
     /**
-     * Opens a dialog to query aggregated app usage from the DB for the given employee and app name.
+     * Rafraîchit l'affichage du dashboard avec les applications chargées.
+     */
+    private void rafraichirDashboard() {
+        // Trouver le panneau de liste dans le dashboard et le mettre à jour
+        for (Component c : panelDashboard.getComponents()) {
+            if (c instanceof JScrollPane) {
+                JScrollPane sp = (JScrollPane) c;
+                JViewport vp = sp.getViewport();
+                Component view = vp.getView();
+                if (view instanceof JPanel) {
+                    JPanel liste = (JPanel) view;
+                    liste.removeAll();
+
+                    for (ApplicationEmploye app : applications) {
+                        JPanel row = new JPanel(new GridLayout(1, 5));
+                        row.setBorder(BorderFactory.createLineBorder(Color.LIGHT_GRAY));
+                        row.add(new JLabel(app.nom));
+                        row.add(new JLabel(app.statut));
+                        row.add(new JLabel(app.memoire));
+                        row.add(new JLabel(app.cpu));
+
+                        JButton histBtn = new JButton("Voir historique");
+                        histBtn.addActionListener(ev -> {
+                            if (dashboardEmployeeId > 0) {
+                                openAppUsageDialog(dashboardEmployeeId, app.nom);
+                            }
+                        });
+                        row.add(histBtn);
+                        liste.add(row);
+                    }
+
+                    liste.revalidate();
+                    liste.repaint();
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens a dialog to query aggregated app usage from the DB for the given
+     * employee and app name.
      */
     public void openAppUsageDialog(int employeeId, String appName) {
         SwingUtilities.invokeLater(() -> {
@@ -291,19 +520,23 @@ public class ApplicationPrincipale extends JFrame {
             JTextField toField = new JTextField();
             panel.add(toField);
             panel.add(new JLabel("Group by:"));
-            JComboBox<String> groupBox = new JComboBox<>(new String[]{"day", "hour"});
+            JComboBox<String> groupBox = new JComboBox<>(new String[] { "day", "hour" });
             panel.add(groupBox);
 
-            int res = JOptionPane.showConfirmDialog(this, panel, "Requête d'usage d'application", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
-            if (res != JOptionPane.OK_OPTION) return;
+            int res = JOptionPane.showConfirmDialog(this, panel, "Requête d'usage d'application",
+                    JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+            if (res != JOptionPane.OK_OPTION)
+                return;
 
             String app = appField.getText().trim();
             String fromS = fromField.getText().trim();
             String toS = toField.getText().trim();
             String group = (String) groupBox.getSelectedItem();
             try {
-                java.sql.Timestamp fromTs = fromS.isEmpty() ? new java.sql.Timestamp(0) : java.sql.Timestamp.valueOf(fromS + " 00:00:00");
-                java.sql.Timestamp toTs = toS.isEmpty() ? new java.sql.Timestamp(System.currentTimeMillis()) : java.sql.Timestamp.valueOf(toS + " 23:59:59");
+                java.sql.Timestamp fromTs = fromS.isEmpty() ? new java.sql.Timestamp(0)
+                        : java.sql.Timestamp.valueOf(fromS + " 00:00:00");
+                java.sql.Timestamp toTs = toS.isEmpty() ? new java.sql.Timestamp(System.currentTimeMillis())
+                        : java.sql.Timestamp.valueOf(toS + " 23:59:59");
                 java.util.List<String[]> rows = db.DBHelper.getAppUsageAggregated(employeeId, app, fromTs, toTs, group);
                 StringBuilder sb = new StringBuilder();
                 sb.append(String.format("Période | Moyenne mémoire (MB) | Moyenne CPU (%%) | Échantillons\n"));
@@ -324,38 +557,89 @@ public class ApplicationPrincipale extends JFrame {
 
     // ================= CHAT ADMIN =================
     private JPanel creerPanelChatAdmin() {
-        JPanel panel = new JPanel(new BorderLayout(10, 10));
+        AdminChatPanel panel = new AdminChatPanel();
 
-        JLabel title = new JLabel("Discussion avec l'Admin", JLabel.CENTER);
-        title.setFont(new Font("Segoe UI", Font.BOLD, 22));
-        panel.add(title, BorderLayout.NORTH);
-
-        JTextArea zoneChat = new JTextArea();
-        zoneChat.setEditable(false);
-        zoneChat.setFont(new Font("Segoe UI", Font.PLAIN, 15));
-
-        JScrollPane scroll = new JScrollPane(zoneChat);
-        panel.add(scroll, BorderLayout.CENTER);
-
-        JTextField message = new JTextField();
-        JButton envoyer = new JButton("Envoyer");
-
-        JPanel bas = new JPanel(new BorderLayout(5, 5));
-        bas.add(message, BorderLayout.CENTER);
-        bas.add(envoyer, BorderLayout.EAST);
-
-        panel.add(bas, BorderLayout.SOUTH);
-
-        JButton retour = new JButton("← Retour dashboard");
-        retour.addActionListener(e -> cardLayout.show(mainPanel, "DASHBOARD"));
-        panel.add(retour, BorderLayout.WEST);
-
-        envoyer.addActionListener(e -> {
-            if (!message.getText().isEmpty()) {
-                zoneChat.append("Employé : " + message.getText() + "\n");
-                zoneChat.append("Admin : Message reçu.\n\n");
-                message.setText("");
+        // connect button: ensure admin netcat is started
+        panel.getConnectButton().addActionListener(e -> {
+            if (ncProcessAdmin == null) {
+                try {
+                    ProcessBuilder pb = new ProcessBuilder("nc", "localhost", "5000");
+                    ncProcessAdmin = pb.start();
+                    ncAdminIn = new BufferedWriter(new OutputStreamWriter(ncProcessAdmin.getOutputStream()));
+                    ncAdminOut = new BufferedReader(new InputStreamReader(ncProcessAdmin.getInputStream()));
+                    // send IDENT
+                    ncAdminIn.write("ADMIN:console\n");
+                    ncAdminIn.flush();
+                    panel.addSystemMessage("Netcat admin connecté");
+                    // reader thread handled at login earlier; keep simple here
+                    panel.getConnectButton().setEnabled(false);
+                    panel.getDisconnectButton().setEnabled(true);
+                } catch (IOException ex) {
+                    panel.addSystemMessage("Impossible de démarrer netcat: " + ex.getMessage());
+                }
             }
+        });
+
+        panel.getDisconnectButton().addActionListener(e -> {
+            // stop netcat if running
+            try {
+                if (ncProcessAdmin != null) {
+                    try {
+                        ncProcessAdmin.destroy();
+                    } catch (Exception ignore) {
+                    }
+                    ncProcessAdmin = null;
+                }
+            } catch (Exception ex) {
+                ex.printStackTrace();
+            }
+            panel.addSystemMessage("Netcat admin déconnecté");
+            panel.getDisconnectButton().setEnabled(false);
+            panel.getConnectButton().setEnabled(true);
+            // stop server if running
+            try {
+                if (serveur != null) {
+                    serveur.stopServer();
+                    serveur = null;
+                    panel.addSystemMessage("Serveur arrêté");
+                }
+                // do not clear employees automatically; only stop services
+            } catch (Exception ex) {
+                ex.printStackTrace();
+            }
+        });
+
+        // Retour au login button: stop services and go back to login
+        panel.getBackToLoginButton().addActionListener(e -> {
+            try {
+                if (ncProcessAdmin != null) {
+                    try {
+                        ncProcessAdmin.destroy();
+                    } catch (Exception ignore) {
+                    }
+                    ncProcessAdmin = null;
+                }
+            } catch (Exception ex) {
+                ex.printStackTrace();
+            }
+            try {
+                if (serveur != null) {
+                    serveur.stopServer();
+                    serveur = null;
+                }
+            } catch (Exception ex) {
+                ex.printStackTrace();
+            }
+            // show login screen
+            cardLayout.show(mainPanel, "LOGIN");
+        });
+
+        // send button: reuse envoyerMessage behavior
+        panel.getSendButton().addActionListener(e -> {
+            JTextField mf = panel.getMessageField();
+            // temporary JTextArea to match signature
+            JTextArea fakeZone = new JTextArea();
+            envoyerMessage(fakeZone, mf);
         });
 
         return panel;
@@ -397,6 +681,8 @@ public class ApplicationPrincipale extends JFrame {
         retour.addActionListener(e -> cardLayout.show(mainPanel, "LISTE"));
         panel.add(retour, BorderLayout.WEST);
 
+        // netcat console removed: messaging is shown directly in the main chat UI
+
         // Méthode d’envoi centralisée
         Runnable sendAction = () -> envoyerMessage(zoneChat, messageField);
 
@@ -431,40 +717,62 @@ public class ApplicationPrincipale extends JFrame {
         if (text.isEmpty())
             return;
 
-        int id = currentChatEmploye.getId();
+        final int[] idHolder = new int[] { currentChatEmploye.getId() };
 
-        // Historique
-        chatHistories.computeIfAbsent(id, k -> new StringBuilder())
-                .append("Admin: ").append(text).append("\n");
-
+        // update history and UI: format like "Admin <timestamp>\n<message>\n\n"
+        int id = idHolder[0];
+        String tsAdmin = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date());
+        String headerAdmin = "Admin " + tsAdmin + "\n";
+        chatHistories.computeIfAbsent(id, k -> new StringBuilder()).append(headerAdmin).append(text).append("\n\n");
         zoneChat.setText(chatHistories.get(id).toString());
         zoneChat.setCaretPosition(zoneChat.getDocument().getLength());
         messageField.setText("");
 
-        // Persist admin message to DB if possible
-        try {
-            // ensure DB id exists
-            if (id <= 0 || !DBHelper.employeeExists(id)) {
-                int ensured = DBHelper.ensureEmployeeExists(currentChatEmploye.getNom(),
-                        currentChatEmploye.getSocket() == null ? ""
-                                : currentChatEmploye.getSocket().getInetAddress().getHostAddress());
-                if (ensured > 0) {
-                    id = ensured;
-                    currentChatEmploye.setId(ensured);
+        // Persist admin message and send it
+        new Thread(() -> {
+            try {
+                // ensure DB id exists
+                if (idHolder[0] <= 0 || !DBHelper.employeeExists(idHolder[0])) {
+                    int ensured = DBHelper.ensureEmployeeExists(currentChatEmploye.getNom(),
+                            currentChatEmploye.getSocket() == null ? ""
+                                    : currentChatEmploye.getSocket().getInetAddress().getHostAddress());
+                    if (ensured > 0) {
+                        idHolder[0] = ensured;
+                        currentChatEmploye.setId(ensured);
+                    }
                 }
-            }
-            if (id > 0) {
-                DBHelper.saveMessage(id, text, true);
-            } else {
-                System.err.println("Impossible d'enregistrer le message admin: employee DB id inconnu pour "
-                        + currentChatEmploye.getNom());
-            }
-        } catch (Exception ex) {
-            ex.printStackTrace();
-        }
 
-        // Envoi réseau (thread séparé)
-        new Thread(() -> envoyerVersSocket(currentChatEmploye, text)).start();
+                // If this is a command, send raw and do not persist as a normal admin message
+                if (text.startsWith("/cmd ")) {
+                    String cmd = text.substring(5);
+                    envoyerVersSocketRaw(currentChatEmploye, cmd);
+                    return;
+                }
+
+                // Prefer admin netcat channel if available — server will persist the message
+                try {
+                    if (ncAdminIn != null) {
+                        ncAdminIn.write("TO:" + idHolder[0] + ":" + text + "\n");
+                        ncAdminIn.flush();
+                        return;
+                    }
+                } catch (Exception ex) {
+                    ex.printStackTrace();
+                }
+
+                // fallback: persist locally and send directly to employee socket
+                if (idHolder[0] > 0) {
+                    DBHelper.saveMessage(idHolder[0], text, true);
+                } else {
+                    System.err.println("Impossible d'enregistrer le message admin: employee DB id inconnu pour "
+                            + currentChatEmploye.getNom());
+                }
+
+                envoyerVersSocket(currentChatEmploye, text);
+            } catch (Exception ex) {
+                ex.printStackTrace();
+            }
+        }).start();
     }
 
     private void envoyerVersSocket(Employe emp, String text) {
@@ -475,6 +783,18 @@ public class ApplicationPrincipale extends JFrame {
             }
         } catch (Exception e) {
             System.err.println("Erreur envoi message à " + emp.getId());
+        }
+    }
+
+    // send raw text (no ADMIN: prefix) so client can execute it as a command
+    private void envoyerVersSocketRaw(Employe emp, String text) {
+        try {
+            if (emp.getSocket() != null && !emp.getSocket().isClosed()) {
+                PrintWriter out = new PrintWriter(emp.getSocket().getOutputStream(), true);
+                out.println(text);
+            }
+        } catch (Exception e) {
+            System.err.println("Erreur envoi commande à " + emp.getId());
         }
     }
 
@@ -511,27 +831,41 @@ public class ApplicationPrincipale extends JFrame {
     public void onEmployeeMessage(Employe emp, String message) {
         int id = emp.getId();
         // append to DB-backed history in-memory cache
+        // Format: "<EmployeeName> <timestamp>\n<message>\n"
+        String ts = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date());
+        String header = emp.getNom() + " " + ts + "\n";
         chatHistories.computeIfAbsent(id, k -> new StringBuilder())
-                .append("Employé: ").append(message).append("\n");
+                .append(header).append(message).append("\n\n");
 
-        // if we're currently chatting with this employee, update UI on EDT
-        if (currentChatEmploye != null && currentChatEmploye.getId() == id) {
-            SwingUtilities.invokeLater(() -> {
-                // find text area and update
-                for (Component c : panelChatEmployee.getComponents()) {
-                    if (c instanceof JScrollPane) {
-                        JScrollPane sp = (JScrollPane) c;
-                        JViewport vp = sp.getViewport();
-                        Component view = vp.getView();
-                        if (view instanceof JTextArea) {
-                            JTextArea ta = (JTextArea) view;
-                            ta.setText(chatHistories.get(id).toString());
-                            ta.setCaretPosition(ta.getDocument().getLength());
-                        }
+        // bring chat to front and update UI so admin sees incoming messages immediately
+        SwingUtilities.invokeLater(() -> {
+            // if not currently chatting with this employee, open chat
+            if (currentChatEmploye == null || currentChatEmploye.getId() != id) {
+                // find employe in list and set as current
+                for (Employe e : employes) {
+                    if (e.getId() == id) {
+                        currentChatEmploye = e;
+                        break;
                     }
                 }
-            });
-        }
+                // load history into chat area
+                openChatFor(currentChatEmploye);
+            }
+            // update the text area
+            for (Component c : panelChatEmployee.getComponents()) {
+                if (c instanceof JScrollPane) {
+                    JScrollPane sp = (JScrollPane) c;
+                    JViewport vp = sp.getViewport();
+                    Component view = vp.getView();
+                    if (view instanceof JTextArea) {
+                        JTextArea ta = (JTextArea) view;
+                        ta.setText(chatHistories.get(id).toString());
+                        ta.setCaretPosition(ta.getDocument().getLength());
+                    }
+                }
+            }
+            cardLayout.show(mainPanel, "CHAT_EMPLOYEE");
+        });
     }
 
     public ServeurSocket getServeur() {

@@ -1,6 +1,5 @@
 package application;
 
-import java.util.*;
 import java.awt.CardLayout;
 import javax.swing.*;
 import java.awt.*;
